@@ -1446,8 +1446,12 @@ fn mm_sport_condition_quote_expiration(
     max_sec: u64,
 ) -> (i64, i64, u64) {
     let condition_key = condition_id.trim().to_ascii_lowercase();
+    let min_ttl_ms = i64::try_from(min_sec.saturating_mul(1_000))
+        .ok()
+        .unwrap_or(61_000)
+        .max(1_000);
     if let Some((expiration_ms, ttl_sec)) = quote_expiry_by_condition.get(&condition_key).copied() {
-        if expiration_ms > now_ms {
+        if expiration_ms > now_ms && expiration_ms.saturating_sub(now_ms) >= min_ttl_ms {
             let expiration_ts = expiration_ms.saturating_div(1_000).max(1);
             return (expiration_ts, expiration_ms, ttl_sec);
         }
@@ -1556,6 +1560,60 @@ fn mm_sport_order_matches_target(
     }
     let denom = target_size_usd.max(row.size_usd).max(1e-9);
     ((row.size_usd - target_size_usd).abs() / denom) <= size_delta_pct
+}
+
+fn mm_sport_market_active_buy_order_notional_usd(rows: &[PendingOrderRecord]) -> f64 {
+    rows.iter()
+        .filter(|row| row.side.eq_ignore_ascii_case("BUY"))
+        .map(|row| row.size_usd.max(0.0))
+        .sum::<f64>()
+}
+
+fn mm_sport_market_pair_quote_free_usdc(
+    available_usdc: Option<f64>,
+    active_buy_order_notional_usd: f64,
+    market_rows: &[PendingOrderRecord],
+) -> Option<f64> {
+    available_usdc
+        .map(|available_usdc| {
+            let market_active_buy_order_notional_usd =
+                mm_sport_market_active_buy_order_notional_usd(market_rows);
+            let other_active_buy_order_notional_usd = (active_buy_order_notional_usd.max(0.0)
+                - market_active_buy_order_notional_usd.max(0.0))
+            .max(0.0);
+            (available_usdc.max(0.0) - other_active_buy_order_notional_usd).max(0.0)
+        })
+        .or(Some(0.0))
+}
+
+fn mm_sport_has_matching_live_buy_pair(
+    market_rows: &[PendingOrderRecord],
+    up_token_id: &str,
+    up_price: f64,
+    up_size_usd: f64,
+    down_token_id: &str,
+    down_price: f64,
+    down_size_usd: f64,
+    tick_size: f64,
+    size_delta_pct: f64,
+) -> bool {
+    let up_live_match = market_rows.iter().any(|row| {
+        row.side.eq_ignore_ascii_case("BUY")
+            && row.token_id.eq_ignore_ascii_case(up_token_id)
+            && mm_sport_order_matches_target(row, up_price, up_size_usd, tick_size, size_delta_pct)
+    });
+    let down_live_match = market_rows.iter().any(|row| {
+        row.side.eq_ignore_ascii_case("BUY")
+            && row.token_id.eq_ignore_ascii_case(down_token_id)
+            && mm_sport_order_matches_target(
+                row,
+                down_price,
+                down_size_usd,
+                tick_size,
+                size_delta_pct,
+            )
+    });
+    up_live_match && down_live_match
 }
 
 fn mm_sport_is_exchange_order_id(order_id: &str) -> bool {
@@ -15052,7 +15110,7 @@ async fn main() -> Result<()> {
                     });
                     ratio_recovery_streak_by_condition
                         .retain(|condition_id, _| ratio_blocked_conditions.contains(condition_id));
-                    let depth_ratio_quote_cap_usd = if mm_sport_cfg_for_loop.quote_size_mode
+                    let depth_ratio_available_usdc = if mm_sport_cfg_for_loop.quote_size_mode
                         == mm::MmSportQuoteSizeMode::DepthRatio
                     {
                         let refresh_due = depth_ratio_available_usdc_cached_at_ms <= 0
@@ -15133,13 +15191,17 @@ async fn main() -> Result<()> {
                             }
                         }
                         depth_ratio_available_usdc_cached
-                            .map(|available_usdc| {
-                                (available_usdc * MM_SPORT_DEPTH_RATIO_USDC_CAP_MULT).max(0.0)
-                            })
+                            .map(|available_usdc| available_usdc.max(0.0))
                             .or(Some(0.0))
                     } else {
                         None
                     };
+                    let active_buy_order_notional_usd = open_orders_by_condition
+                        .values()
+                        .flatten()
+                        .filter(|row| row.side.eq_ignore_ascii_case("BUY"))
+                        .map(|row| row.size_usd.max(0.0))
+                        .sum::<f64>();
 
                     for market in &active_markets {
                         let condition_has_inventory =
@@ -15175,6 +15237,32 @@ async fn main() -> Result<()> {
                             .get(&market.condition_id)
                             .cloned()
                             .unwrap_or_default();
+                        if market_rows.is_empty() {
+                            quote_expiry_by_condition
+                                .remove(&market.condition_id.trim().to_ascii_lowercase());
+                        }
+                        let market_active_buy_order_notional_usd =
+                            mm_sport_market_active_buy_order_notional_usd(market_rows.as_slice());
+                        let other_active_buy_order_notional_usd = (active_buy_order_notional_usd
+                            .max(0.0)
+                            - market_active_buy_order_notional_usd.max(0.0))
+                        .max(0.0);
+                        let pair_quote_free_usdc = mm_sport_market_pair_quote_free_usdc(
+                            depth_ratio_available_usdc,
+                            active_buy_order_notional_usd,
+                            market_rows.as_slice(),
+                        );
+                        let depth_ratio_quote_cap_usd = if mm_sport_cfg_for_loop.quote_size_mode
+                            == mm::MmSportQuoteSizeMode::DepthRatio
+                        {
+                            pair_quote_free_usdc
+                                .map(|available_usdc| {
+                                    (available_usdc * MM_SPORT_DEPTH_RATIO_USDC_CAP_MULT).max(0.0)
+                                })
+                                .or(Some(0.0))
+                        } else {
+                            None
+                        };
                         let up_no_exit_side_paused = mm_sport_no_exit_side_pause_active(
                             &no_exit_side_pause_by_token,
                             market.up_token_id.as_str(),
@@ -15762,7 +15850,7 @@ async fn main() -> Result<()> {
                             let mut down_target_ratio = None;
                             let mut up_raw_quote_shares = None;
                             let mut down_raw_quote_shares = None;
-                            let (quote_floor_shares, mut up_quote_shares, mut down_quote_shares) =
+                            let (quote_floor_shares, up_quote_shares, down_quote_shares) =
                                 match mm_sport_cfg_for_loop.quote_size_mode {
                                     mm::MmSportQuoteSizeMode::Multiple => {
                                         let floor_shares = (market.reward_min_size_shares
@@ -15935,46 +16023,55 @@ async fn main() -> Result<()> {
                             if mm_sport_cfg_for_loop.quote_size_mode
                                 == mm::MmSportQuoteSizeMode::DepthRatio
                             {
-                                if let Some(pair_budget_usd) = depth_ratio_quote_cap_usd {
-                                    let pair_budget_usd = pair_budget_usd.max(0.0);
-                                    let raw_up_notional_usd =
+                                if let Some(pair_quote_cap_usd) = depth_ratio_quote_cap_usd {
+                                    let pair_quote_cap_usd = pair_quote_cap_usd.max(0.0);
+                                    let up_target_size_usd =
                                         up_quote_shares.max(0.0) * up_best_bid.max(0.0);
-                                    let raw_down_notional_usd =
+                                    let down_target_size_usd =
                                         down_quote_shares.max(0.0) * down_best_bid.max(0.0);
-                                    let raw_pair_notional_usd =
-                                        raw_up_notional_usd + raw_down_notional_usd;
-                                    let mut scale = 1.0_f64;
-                                    if !raw_pair_notional_usd.is_finite()
-                                        || raw_pair_notional_usd <= 0.0
-                                        || !pair_budget_usd.is_finite()
-                                        || pair_budget_usd <= 0.0
+                                    let pair_quote_notional_usd =
+                                        up_target_size_usd + down_target_size_usd;
+                                    let keep_live_pair = mm_sport_has_matching_live_buy_pair(
+                                        market_rows.as_slice(),
+                                        market.up_token_id.as_str(),
+                                        up_best_bid,
+                                        up_target_size_usd,
+                                        market.down_token_id.as_str(),
+                                        down_best_bid,
+                                        down_target_size_usd,
+                                        market.minimum_tick_size,
+                                        mm_sport_cfg_for_loop.size_requote_delta_pct,
+                                    );
+                                    if pair_quote_cap_usd.is_finite()
+                                        && pair_quote_cap_usd >= 0.0
+                                        && pair_quote_notional_usd > pair_quote_cap_usd + 1e-9
                                     {
-                                        scale = 0.0;
-                                    } else if raw_pair_notional_usd > pair_budget_usd + 1e-9 {
-                                        scale = (pair_budget_usd / raw_pair_notional_usd)
-                                            .clamp(0.0, 1.0);
-                                    }
-                                    if scale < 1.0 - 1e-9 {
-                                        up_quote_shares *= scale;
-                                        down_quote_shares *= scale;
-                                        let scaled_up_notional_usd =
-                                            up_quote_shares.max(0.0) * up_best_bid.max(0.0);
-                                        let scaled_down_notional_usd =
-                                            down_quote_shares.max(0.0) * down_best_bid.max(0.0);
+                                        if !keep_live_pair && !market_rows.is_empty() {
+                                            let _ = mm_sport_cancel_pending_rows(
+                                                &api_for_mm_sport,
+                                                &tracking_db_for_mm_sport,
+                                                market_rows.as_slice(),
+                                            )
+                                            .await;
+                                        }
                                         log_event(
-                                            "mm_sport_depth_ratio_pair_budget_scaled",
+                                            "mm_sport_skip_pair_buy_capacity",
                                             json!({
                                                 "strategy_id": STRATEGY_ID_MM_SPORT_V1,
                                                 "condition_id": market.condition_id,
-                                                "pair_budget_usd": pair_budget_usd,
-                                                "raw_pair_notional_usd": raw_pair_notional_usd,
-                                                "raw_up_notional_usd": raw_up_notional_usd,
-                                                "raw_down_notional_usd": raw_down_notional_usd,
-                                                "scale": scale,
-                                                "scaled_up_notional_usd": scaled_up_notional_usd,
-                                                "scaled_down_notional_usd": scaled_down_notional_usd
+                                                "active_buy_order_notional_usd": active_buy_order_notional_usd,
+                                                "market_active_buy_order_notional_usd": market_active_buy_order_notional_usd,
+                                                "other_active_buy_order_notional_usd": other_active_buy_order_notional_usd,
+                                                "pair_quote_notional_usd": pair_quote_notional_usd,
+                                                "pair_quote_cap_usd": pair_quote_cap_usd,
+                                                "keep_live_pair": keep_live_pair,
+                                                "up_best_bid": up_best_bid,
+                                                "down_best_bid": down_best_bid,
+                                                "up_quote_shares": up_quote_shares,
+                                                "down_quote_shares": down_quote_shares
                                             }),
                                         );
+                                        continue;
                                     }
                                 }
                             }
@@ -35150,5 +35247,125 @@ mod tests {
         let status = OrderStatusType::Unknown("LIVE_PENDING".to_string());
         assert!(!mm_order_status_is_terminal(&status));
         assert_eq!(mm_pending_terminal_status(&status), None);
+    }
+
+    fn test_pending_buy_row(
+        order_id: &str,
+        condition_id: &str,
+        size_usd: f64,
+    ) -> PendingOrderRecord {
+        PendingOrderRecord {
+            order_id: order_id.to_string(),
+            trade_key: format!("trade:{order_id}"),
+            token_id: format!("token:{order_id}"),
+            condition_id: Some(condition_id.to_string()),
+            timeframe: "MM".to_string(),
+            strategy_id: STRATEGY_ID_MM_SPORT_V1.to_string(),
+            asset_symbol: None,
+            entry_mode: "ENTRY".to_string(),
+            period_timestamp: 0,
+            price: 0.5,
+            size_usd,
+            side: "BUY".to_string(),
+            status: "OPEN".to_string(),
+        }
+    }
+
+    fn test_pending_buy_row_with_target(
+        order_id: &str,
+        condition_id: &str,
+        token_id: &str,
+        price: f64,
+        size_usd: f64,
+    ) -> PendingOrderRecord {
+        PendingOrderRecord {
+            order_id: order_id.to_string(),
+            trade_key: format!("trade:{order_id}"),
+            token_id: token_id.to_string(),
+            condition_id: Some(condition_id.to_string()),
+            timeframe: "MM".to_string(),
+            strategy_id: STRATEGY_ID_MM_SPORT_V1.to_string(),
+            asset_symbol: None,
+            entry_mode: "ENTRY".to_string(),
+            period_timestamp: 0,
+            price,
+            size_usd,
+            side: "BUY".to_string(),
+            status: "OPEN".to_string(),
+        }
+    }
+
+    #[test]
+    fn mm_sport_market_pair_quote_free_usdc_excludes_current_market_notional() {
+        let market_rows = vec![
+            test_pending_buy_row("a", "cond-a", 228.0),
+            test_pending_buy_row("b", "cond-a", 960.0),
+        ];
+
+        let free_usdc = mm_sport_market_pair_quote_free_usdc(
+            Some(6070.316_752),
+            5_940.0,
+            market_rows.as_slice(),
+        )
+        .expect("free usdc");
+
+        assert!((free_usdc - 1_318.316_752).abs() < 1e-9);
+    }
+
+    #[test]
+    fn mm_sport_market_pair_quote_free_usdc_matches_total_when_market_has_no_active_rows() {
+        let free_usdc = mm_sport_market_pair_quote_free_usdc(Some(6070.316_752), 5_940.0, &[])
+            .expect("free usdc");
+
+        assert!((free_usdc - 130.316_752).abs() < 1e-9);
+    }
+
+    #[test]
+    fn mm_sport_has_matching_live_buy_pair_requires_both_sides() {
+        let rows = vec![
+            test_pending_buy_row_with_target("a", "cond-a", "up", 0.19, 228.0),
+            test_pending_buy_row_with_target("b", "cond-a", "down", 0.80, 960.0),
+        ];
+        assert!(mm_sport_has_matching_live_buy_pair(
+            rows.as_slice(),
+            "up",
+            0.19,
+            228.0,
+            "down",
+            0.80,
+            960.0,
+            0.01,
+            0.03,
+        ));
+
+        let one_sided = vec![test_pending_buy_row_with_target(
+            "c", "cond-a", "up", 0.19, 228.0,
+        )];
+        assert!(!mm_sport_has_matching_live_buy_pair(
+            one_sided.as_slice(),
+            "up",
+            0.19,
+            228.0,
+            "down",
+            0.80,
+            960.0,
+            0.01,
+            0.03,
+        ));
+    }
+
+    #[test]
+    fn mm_sport_condition_quote_expiration_reuses_only_when_min_window_remains() {
+        let mut expiries = std::collections::HashMap::new();
+        expiries.insert("cond-a".to_string(), (200_000, 200));
+
+        let reused = mm_sport_condition_quote_expiration(&mut expiries, 100_000, "cond-a", 61, 300);
+        assert_eq!(reused, (200, 200_000, 200));
+
+        let refreshed =
+            mm_sport_condition_quote_expiration(&mut expiries, 150_000, "cond-a", 61, 300);
+        assert!(refreshed.1 >= 211_000);
+        assert_ne!(refreshed.1, 200_000);
+        assert!(refreshed.2 >= 61);
     }
 }
