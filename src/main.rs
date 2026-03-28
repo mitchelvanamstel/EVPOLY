@@ -167,6 +167,10 @@ struct ArbiterExecutionRequest {
     place_sell_orders: bool,
     source_timeframe: Option<String>,
     timing: ArbiterExecutionTiming,
+    /// Live Coinbase book state for direction re-validation at submit time (endgame only).
+    direction_guard_coinbase: Option<coinbase_ws::SharedCoinbaseBookState>,
+    /// Base (opening) mid price used to determine intended direction (endgame only).
+    direction_guard_base_mid: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4913,6 +4917,76 @@ async fn main() -> Result<()> {
                             }
                         }
 
+                        // Direction consistency guard: for endgame requests, re-read the
+                        // live Coinbase mid price and verify the direction still agrees
+                        // with the intent.  If the price has flipped relative to the base,
+                        // drop the order instead of betting against the current trend.
+                        if let (Some(cb_state), Some(base_mid)) = (
+                            request.direction_guard_coinbase.as_ref(),
+                            request.direction_guard_base_mid,
+                        ) {
+                            let guard = cb_state.read().await;
+                            let live_mid = guard
+                                .mid_price
+                                .or_else(|| {
+                                    match (guard.best_bid, guard.best_ask) {
+                                        (Some(b), Some(a)) if a > b && b > 0.0 => {
+                                            Some((b + a) / 2.0)
+                                        }
+                                        _ => None,
+                                    }
+                                });
+                            drop(guard);
+                            if let Some(live_mid) = live_mid.filter(|v| v.is_finite() && *v > 0.0) {
+                                let live_direction = if live_mid >= base_mid {
+                                    Direction::Up
+                                } else {
+                                    Direction::Down
+                                };
+                                if live_direction != request.intent.direction {
+                                    let live_distance_bps =
+                                        ((live_mid - base_mid).abs() / base_mid * 10_000.0).max(0.0);
+                                    log_event(
+                                        "endgame_direction_guard_blocked",
+                                        json!({
+                                            "request_id": request.request_id,
+                                            "strategy_id": request.intent.strategy_id,
+                                            "timeframe": request_timeframe_label(&request),
+                                            "entry_mode": request.entry_mode.as_str(),
+                                            "period_timestamp": request.opportunity.period_timestamp,
+                                            "token_id": request.opportunity.token_id,
+                                            "intent_direction": match request.intent.direction { Direction::Up => "UP", Direction::Down => "DOWN" },
+                                            "live_direction": match live_direction { Direction::Up => "UP", Direction::Down => "DOWN" },
+                                            "base_mid": base_mid,
+                                            "live_mid": live_mid,
+                                            "live_distance_bps": live_distance_bps,
+                                            "submit_ts_ms": now_submit_ms,
+                                            "decision_ts_ms": request.timing.decision_ts_ms,
+                                            "worker_pool": pool_label_for_submit
+                                        }),
+                                    );
+                                    let mut gate = worker_idempotency_for_submit.lock().await;
+                                    gate.finish_failure(
+                                        &logical_key_for_submit,
+                                        &scope_key_for_submit,
+                                        chrono::Utc::now().timestamp_millis(),
+                                        ExecutionErrorClass::Permanent,
+                                    );
+                                    drop(gate);
+                                    request.timing.worker_done_ts_ms =
+                                        Some(chrono::Utc::now().timestamp_millis());
+                                    log_arbiter_request_timing(
+                                        &request,
+                                        pool_label_for_submit,
+                                        worker_index,
+                                        "direction_guard_drop",
+                                        Some("live_price_direction_flipped"),
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+
                         if request.intent.strategy_id == STRATEGY_ID_SESSIONBAND_V1 {
                             let max_gap_ms = sessionband_max_decision_to_submit_ms();
                             let decision_to_submit_ms =
@@ -6868,6 +6942,10 @@ async fn main() -> Result<()> {
                             )
                             .with_proxy_snapshot(proxy_update_ts_ms, proxy_age_ms)
                             .with_proxy_max_age_override(Some(alpha_submit_proxy_max_age_ms)),
+                            direction_guard_coinbase: coinbase_states_for_endgame
+                                .get(symbol.as_str())
+                                .cloned(),
+                            direction_guard_base_mid: Some(plan.base_mid_cb),
                         };
 
                         let mut endgame_tick_payload = serde_json::Map::new();
@@ -8760,6 +8838,8 @@ async fn main() -> Result<()> {
                                             timing: ArbiterExecutionTiming::new_decision(
                                                 chrono::Utc::now().timestamp_millis(),
                                             ),
+                                            direction_guard_coinbase: None,
+                                            direction_guard_base_mid: None,
                                         };
                                         let mut sent = false;
                                         for retry in 0..=1 {
@@ -9363,6 +9443,8 @@ async fn main() -> Result<()> {
                                                                 chrono::Utc::now()
                                                                     .timestamp_millis(),
                                                             ),
+                                                        direction_guard_coinbase: None,
+                                                        direction_guard_base_mid: None,
                                                     };
                                                     for retry in 0..=1 {
                                                         match enqueue_arbiter_request(
@@ -9956,6 +10038,8 @@ async fn main() -> Result<()> {
                                                     timing: ArbiterExecutionTiming::new_decision(
                                                         chrono::Utc::now().timestamp_millis(),
                                                     ),
+                                                    direction_guard_coinbase: None,
+                                                    direction_guard_base_mid: None,
                                                 };
                                                 for retry in 0..=1 {
                                                     match enqueue_arbiter_request(
@@ -10928,6 +11012,8 @@ async fn main() -> Result<()> {
                                                                 chrono::Utc::now()
                                                                     .timestamp_millis(),
                                                             ),
+                                                        direction_guard_coinbase: None,
+                                                        direction_guard_base_mid: None,
                                                     };
                                                     let mut sent = false;
                                                     for retry in 0..=1 {
@@ -11409,6 +11495,8 @@ async fn main() -> Result<()> {
                                                 timing: ArbiterExecutionTiming::new_decision(
                                                     chrono::Utc::now().timestamp_millis(),
                                                 ),
+                                                direction_guard_coinbase: None,
+                                                direction_guard_base_mid: None,
                                             };
                                             action_nonce = action_nonce.saturating_add(1);
                                             let current_nonce = action_nonce;
@@ -12513,6 +12601,8 @@ async fn main() -> Result<()> {
                                     chrono::Utc::now().timestamp_millis(),
                                 )
                                 .with_proxy_snapshot(Some(proxy_update_ts_ms), Some(proxy_age_ms)),
+                                direction_guard_coinbase: None,
+                                direction_guard_base_mid: None,
                             };
 
                             log_event(
@@ -13268,6 +13358,8 @@ async fn main() -> Result<()> {
                                 timing: ArbiterExecutionTiming::new_decision(
                                     chrono::Utc::now().timestamp_millis(),
                                 ),
+                                direction_guard_coinbase: None,
+                                direction_guard_base_mid: None,
                             };
 
                             match enqueue_arbiter_request(
@@ -25355,6 +25447,8 @@ async fn main() -> Result<()> {
                                     timing: ArbiterExecutionTiming::new_decision(
                                         chrono::Utc::now().timestamp_millis(),
                                     ),
+                                    direction_guard_coinbase: None,
+                                    direction_guard_base_mid: None,
                                 };
                                 match enqueue_arbiter_request_mm(
                                     &arbiter_exec_tx_for_mm_rewards,
@@ -28585,6 +28679,8 @@ async fn main() -> Result<()> {
                             timing: ArbiterExecutionTiming::new_decision(
                                 chrono::Utc::now().timestamp_millis(),
                             ),
+                            direction_guard_coinbase: None,
+                            direction_guard_base_mid: None,
                         };
                         upsert_feature_snapshot(
                             tracking_db_for_premarket.as_ref(),
